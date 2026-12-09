@@ -1,41 +1,61 @@
-
 #include "BluetoothSerial.h"
 #include "HX711.h"
 #include "esp_bt_device.h"
+#include <math.h>
 
 BluetoothSerial SerialBT;
 HX711 balanca;
 
 // Pinos HX711
-#define PINO_DT  4
-#define PINO_SCK 5
+#define PINO_DT  18
+#define PINO_SCK 19
 
-// Calibracao: substituir pelo valor encontrado
-// Unidade: contagens do HX711 por Newton
-float FATOR_CALIBRACAO = 1000.0;
+// Contagens do HX711 por Newton
+const float FATOR_CALIBRACAO = 1000.0;
 
-// Intervalo entre transmissoes
+// Configuracoes do filtro
+const float ALPHA = 0.25;
+const float ZONA_MORTA = 0.2;
+
+// Configuracoes de tempo
 const unsigned long INTERVALO = 100;
+const unsigned long TIMEOUT_HX711 = 1000;
 
-// Controle de tempo
 unsigned long ultimoEnvio = 0;
+unsigned long ultimaLeitura = 0;
+
+// Controle do sinal
+float forcaFiltrada = 0.0;
+bool primeiraLeitura = true;
+bool novaLeitura = false;
+bool falhaSensor = false;
+
+// Controle da tara
+const int AMOSTRAS_TARA = 20;
+
+int amostrasColetadas = 0;
+int64_t somaTara = 0;
+long offset = 0;
+bool calibrado = false;
 
 void setup() {
 
   Serial.begin(115200);
 
-  // Inicializa HX711
   balanca.begin(PINO_DT, PINO_SCK);
 
   Serial.println("Inicializando transmissor...");
 
-  // Inicializa Bluetooth classico
+  // Inicializa Bluetooth
   if (!SerialBT.begin("ESP32_FORCA")) {
     Serial.println("Erro ao iniciar Bluetooth!");
-    while (true) delay(1000);
+
+    while (true) {
+      delay(1000);
+    }
   }
 
-  // Exibe endereco Bluetooth
+  // Exibe endereco MAC
   const uint8_t *mac = esp_bt_dev_get_address();
 
   if (mac != nullptr) {
@@ -46,51 +66,129 @@ void setup() {
     );
   }
 
-  // Aguarda o HX711
-  if (!balanca.wait_ready_timeout(5000)) {
-    Serial.println("ERRO: HX711 nao encontrado!");
-    while (true) delay(1000);
-  }
+  ultimaLeitura = millis();
 
-  balanca.set_scale(FATOR_CALIBRACAO);
-
-  // IMPORTANTE: iniciar sem carga aplicada
-  balanca.tare(20);
-
-  Serial.println("Transmissor pronto!");
-  Serial.println("Aguardando conexao Bluetooth...");
+  Serial.println("Calibrando HX711...");
+  Serial.println("Nao aplique forca durante a tara.");
 }
 
 void loop() {
 
   unsigned long agora = millis();
 
-  if (agora - ultimoEnvio >= INTERVALO) {
+  // Verifica se existe uma nova amostra
+  if (balanca.is_ready()) {
 
-    ultimoEnvio = agora;
+    long leituraBruta = balanca.read();
 
-    if (balanca.wait_ready_timeout(50)) {
+    ultimaLeitura = millis();
 
-      // Leitura convertida para Newtons
-      float forca = balanca.get_units(5);
+    // Recuperacao automatica
+    if (falhaSensor) {
+      falhaSensor = false;
+      primeiraLeitura = true;
 
-      // Evita pequenas leituras negativas por ruido
-      if (forca < 0 && forca > -0.2) {
-        forca = 0;
+      Serial.println("HX711 reconectado!");
+    }
+
+    // Calibracao inicial sem bloquear o loop
+    if (!calibrado) {
+
+      somaTara += leituraBruta;
+      amostrasColetadas++;
+
+      if (amostrasColetadas >= AMOSTRAS_TARA) {
+
+        offset = somaTara / AMOSTRAS_TARA;
+        calibrado = true;
+
+        Serial.println("Calibracao concluida!");
+        Serial.println("Transmissor pronto!");
       }
 
-      // Formato: F,12.34
-      if (isfinite(forca)) {
+      return;
+    }
 
-        SerialBT.printf("F,%.3f\n", forca);
+    // Converte a leitura para Newtons
+    float forca =
+      (leituraBruta - offset) / FATOR_CALIBRACAO;
 
-        Serial.print("Forca: ");
-        Serial.print(forca, 3);
-        Serial.println(" N");
-      }
+    // Protecao contra valores invalidos
+    if (!isfinite(forca)) {
+      novaLeitura = false;
+      return;
+    }
+
+    // Valores negativos viram zero
+    if (forca < 0.0) {
+      forca = 0.0;
+      forcaFiltrada = 0.0;
+    }
+
+    // Elimina pequenas oscilacoes proximas de zero
+    if (forca < ZONA_MORTA) {
+      forca = 0.0;
+    }
+
+    // Filtro exponencial
+    if (primeiraLeitura) {
+
+      forcaFiltrada = forca;
+      primeiraLeitura = false;
 
     } else {
+
+      forcaFiltrada =
+        ALPHA * forca +
+        (1.0 - ALPHA) * forcaFiltrada;
+    }
+
+    // Protecao final
+    if (forcaFiltrada < ZONA_MORTA) {
+      forcaFiltrada = 0.0;
+    }
+
+    novaLeitura = true;
+  }
+
+  // Detecta falha real de comunicacao
+  agora = millis();
+
+  if (agora - ultimaLeitura >= TIMEOUT_HX711) {
+
+    novaLeitura = false;
+
+    if (!falhaSensor) {
+
+      falhaSensor = true;
+      forcaFiltrada = 0.0;
+
+      if (!calibrado) {
+        amostrasColetadas = 0;
+        somaTara = 0;
+      }
+
       Serial.println("ERRO: HX711 sem resposta!");
     }
   }
+
+  // Transmissao Bluetooth
+  if (calibrado &&
+      !falhaSensor &&
+      novaLeitura &&
+      agora - ultimoEnvio >= INTERVALO) {
+
+    ultimoEnvio = agora;
+    novaLeitura = false;
+
+    if (SerialBT.hasClient()) {
+      SerialBT.printf("F,%.3f\n", forcaFiltrada);
+    }
+
+    Serial.print("Forca: ");
+    Serial.print(forcaFiltrada, 3);
+    Serial.println(" N");
+  }
+
+  delay(1);
 }

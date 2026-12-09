@@ -15,29 +15,43 @@ flowchart LR
 
 | Sketch | Função |
 | --- | --- |
-| [Transmissor · TX](sketch_dec7a_Esp32Tx/sketch_dec7a_Esp32Tx.ino) | Faz a tara na inicialização, calcula a média de cinco amostras e envia a força em newtons com três casas decimais. |
-| [Receptor · RX](sketch_dec7b_Esp32Rx/sketch_dec7b_Esp32Rx.ino) | Conecta ao TX pelo endereço Bluetooth, escolhe um nível de PWM e ajusta a potência dos dois motores em rampa. |
+| [Transmissor · TX](sketch_dec7a_Esp32Tx/sketch_dec7a_Esp32Tx.ino) | Faz a tara com 20 amostras, converte as contagens do HX711 em newtons e suaviza a leitura com um filtro exponencial. |
+| [Receptor · RX](sketch_dec7b_Esp32Rx/sketch_dec7b_Esp32Rx.ino) | Conecta ao TX pelo endereço Bluetooth, valida a mensagem e aplica o PWM correspondente à faixa de força nos dois motores. |
 
-O TX anuncia o nome `ESP32_FORCA` e envia uma linha por leitura, como `F,12.340` seguida de uma quebra de linha. O intervalo configurado é de 100 ms, mas a cadência real depende do tempo de aquisição das cinco amostras. O RX zera o PWM ao detectar desconexão ou quando passam mais de 700 ms sem uma leitura aceita.
+O TX anuncia o nome `ESP32_FORCA`. Com o RX conectado, envia mensagens como `F,12.340` seguidas de uma quebra de linha. Os envios são espaçados por pelo menos 100 ms e dependem de haver uma amostra nova. Após 1 s sem resposta do HX711, o TX suspende o envio até o sensor voltar a responder. O RX desliga os motores ao perder a conexão, ao detectar dados inválidos ou após 500 ms sem uma nova leitura válida desde a última recepção aceita.
 
-## Materiais e conexões
+## Esquemático e conexões
+
+![Esquemático com a célula de carga, o HX711 e o ESP32 TX na parte superior, e o ESP32 RX, o L298N, os dois motores e a fonte de 5 V na parte inferior.](circuito/carrinho.svg)
+
+Abra o [projeto KiCad](circuito/carrinho.kicad_pro) para editar o [esquemático](circuito/carrinho.kicad_sch). Mantenha a pasta `circuito` completa para que o editor encontre a biblioteca de símbolos dos módulos.
 
 - Dois ESP32 DevKit com Bluetooth clássico, usando o ESP32 original.
 - Uma célula de carga e um módulo HX711.
-- Uma ponte H L298N, dois motores DC e alimentação adequada aos motores.
+- Uma ponte H L298N, dois motores DC e uma fonte USB de 5 V com corrente suficiente para a partida dos motores.
 - Cabos USB de dados para programar as placas.
 
-### TX · HX711
+Os circuitos TX e RX são independentes e trocam dados por Bluetooth clássico (SPP). Cada circuito tem seu próprio GND de referência.
+
+### Transmissor · Célula de carga, HX711 e ESP32
 
 | HX711 | ESP32 TX |
 | --- | --- |
-| DT / DOUT | GPIO 4 |
-| SCK / CLK | GPIO 5 |
+| VCC | 3V3 (3,3 V) |
 | GND | GND |
+| DT / DOUT | GPIO 18 |
+| SCK / CLK | GPIO 19 |
 
-Use uma alimentação compatível com o módulo e sinais de 3,3 V no ESP32. Ligue a célula de carga aos terminais de excitação e sinal do HX711 conforme a pinagem da célula.
+| Fio da célula usada no projeto | HX711 | Função |
+| --- | --- | --- |
+| Vermelho | E+ | Excitação positiva da ponte resistiva |
+| Preto | E− | Excitação negativa da ponte resistiva |
+| Verde | A+ | Entrada positiva do sinal diferencial |
+| Branco | A− | Entrada negativa do sinal diferencial |
 
-### RX · L298N
+Os terminais B+ e B− ficam livres. As cores são as da célula usada no projeto. Para outro modelo, confira a pinagem do fabricante.
+
+### Receptor · ESP32, L298N e motores
 
 | L298N | ESP32 RX |
 | --- | --- |
@@ -49,28 +63,56 @@ Use uma alimentação compatível com o módulo e sinais de 3,3 V no ESP32. Ligu
 | IN4 | GPIO 33 |
 | GND | GND |
 
-Remova os jumpers de ENA e ENB, se presentes, para que os pinos recebam o PWM do ESP32. Ligue um motor em OUT1/OUT2 e o outro em OUT3/OUT4. Mantenha o GND do driver em comum com o do RX e use a alimentação do driver para os motores.
+| Terminal do módulo | Ligação |
+| --- | --- |
+| +12V (VS) | 5 V da fonte USB para a potência dos motores |
+| +5V | 5 V da mesma fonte para a lógica do módulo |
+| GND | Negativo da fonte USB e GND do ESP32 RX em comum |
+| OUT1 e OUT2 | Motor A |
+| OUT3 e OUT4 | Motor B |
 
-## Compilação, calibração e teste
+Remova os jumpers **ENA**, **ENB** e **5V-EN**. Leve os 5 V e o GND diretamente da fonte ao módulo para evitar que a corrente dos motores passe pelo ESP32. O terminal de potência do módulo vem marcado como **+12V (VS)** e recebe **5 V** nesta montagem. A queda de tensão na ponte H reduz a tensão que chega aos motores, especialmente sob carga. [Datasheet do L298](https://www.st.com/resource/en/datasheet/l298.pdf)
 
-1. No Arduino IDE, instale o pacote **esp32 by Espressif Systems** da série **3.x** e a biblioteca **HX711** de Bogdan Necula. O RX usa a API `ledcAttach` e o Bluetooth clássico vem com o pacote da placa.
+## Como a força é calculada em newtons
+
+1. **Tara.** O TX calcula a média de 20 leituras brutas do HX711 com a célula sem força aplicada. Essa média é o `offset`, medido em contagens.
+2. **Conversão.** O TX subtrai a tara da leitura bruta e divide o resultado pelo `FATOR_CALIBRACAO`, em contagens por newton.
+3. **Filtragem.** Valores negativos viram zero e zeram o estado do filtro. O firmware também zera valores abaixo de 0,2 N antes e depois do filtro. A primeira leitura inicializa o filtro e as seguintes combinam 25% da leitura nova e 75% do valor filtrado anterior.
+
+```text
+offset = soma das 20 leituras sem carga / 20
+força (N) = (leitura bruta − offset) / FATOR_CALIBRACAO
+força filtrada = 0,25 × força atual + 0,75 × força filtrada anterior
+```
+
+Para calibrar, aplique uma força de referência no mesmo sentido usado na montagem. Com uma massa suspensa, a força de referência é o peso, calculado por **F = m × g**, com a massa em quilogramas e **g ≈ 9,81 m/s²**. Uma massa de 1 kg gera cerca de 9,81 N nessa condição.
+
+```text
+FATOR_CALIBRACAO = (leitura bruta com carga − offset) / força de referência em N
+```
+
+Por exemplo, se a tara for 100 000 contagens e a leitura bruta estabilizar em 109 810 contagens com 1 kg, o fator será `(109810 − 100000) / 9,81 = 1000` contagens por newton. O Monitor Serial da versão atual exibe a força filtrada. Para calibrar usando esse valor, espere a leitura estabilizar e use `fator novo = fator atual × força indicada / força de referência`. O valor inicial `1000.0` é uma configuração do firmware e deve ser ajustado para a célula montada.
+
+## Compilação e teste
+
+1. No Arduino IDE, instale o pacote **esp32 by Espressif Systems** e a biblioteca **HX711** de Bogdan Necula. O RX seleciona no código a API de PWM para o core ESP32 2.x ou 3.x.
 2. Abra o sketch TX, selecione **ESP32 Dev Module** e a porta da placa transmissora. Use **Verificar** e depois **Carregar**.
 3. Abra o Monitor Serial a **115200 baud** e reinicie o TX com a célula sem carga para fazer a tara. Anote o **MAC Bluetooth** exibido pelo sketch.
-4. Aplique uma força conhecida e ajuste `FATOR_CALIBRACAO` no TX. Use o valor atual multiplicado pela razão entre a leitura e a força de referência. Por exemplo, se o TX mostra 12 N para uma força de 10 N, multiplique o fator atual por 1,2. O valor inicial `1000.0` deve ser calibrado para a célula montada.
+4. Calibre `FATOR_CALIBRACAO` com a força de referência e carregue novamente o TX, se o valor mudar.
 5. No sketch RX, confira se `MAC_TRANSMISSOR` corresponde ao endereço exibido no Monitor Serial do TX. Grave o RX na outra placa.
-6. Faça o primeiro teste com as rodas suspensas. Confira no Monitor Serial do RX a força, o nível e o PWM alvo. Desligue o TX e verifique se os motores param.
+6. Faça o primeiro teste com as rodas suspensas. Confira a força, o nível, o PWM e o ciclo de trabalho no Monitor Serial do RX. Desligue o TX e verifique se os motores param.
 
 ## Níveis de acionamento
 
-O RX aplica PWM de 1 kHz, com resolução de 8 bits, nas duas saídas de habilitação. O valor atual se aproxima do alvo em etapas a cada 20 ms.
+O RX aplica o mesmo PWM de **1 kHz**, com resolução de **8 bits**, em ENA e ENB. Ao receber uma leitura válida, aplica diretamente o PWM da faixa correspondente. Os pinos de direção mantêm os dois motores em avanço quando há acionamento. A faixa de parada vai até `FORCA_BASE + TOLERANCIA`, ou **24 + 10 = 34 N**.
 
-| Força recebida | Nível | PWM alvo (0–255) |
-| --- | ---: | ---: |
-| Até 0,2 N | 0 | 0 |
-| Acima de 0,2 até 5 N | 1 | 50 |
-| Acima de 5 até 10 N | 2 | 100 |
-| Acima de 10 até 15 N | 3 | 180 |
-| Acima de 15 N | 4 | 255 |
+| Força recebida | Nível | PWM (0–255) | Ciclo de trabalho |
+| --- | ---: | ---: | ---: |
+| Até 34 N | 0 | 0 | 0% |
+| Acima de 34 até 50 N | 1 | 50 | 19,6% |
+| Acima de 50 até 200 N | 2 | 100 | 39,2% |
+| Acima de 200 até 300 N | 3 | 180 | 70,6% |
+| Acima de 300 N | 4 | 255 | 100% |
 
 ## Diagnóstico
 
@@ -79,5 +121,5 @@ O RX aplica PWM de 1 kHz, com resolução de 8 bits, nas duas saídas de habilit
 | `no upload port provided` ou porta indisponível | Selecione a porta da placa em **Ferramentas → Porta**. Feche o Monitor Serial e outros programas que estejam usando essa COM. |
 | `Failed to connect` durante a gravação | Confira o cabo USB e a porta. Se necessário, use a velocidade de upload de 115200 e segure **BOOT** enquanto o gravador mostra `Connecting...`. |
 | `can't create ... .o` ou `cannot find -l...` com caminho acentuado no Windows | Configure o diretório de dados do Arduino e o cache de compilação em caminhos sem acentos, como `C:\ArduinoData` e `C:\ArduinoBuild\cache`. |
-| `ERRO: HX711 nao encontrado!` após reiniciar | Confira a alimentação, o GND comum, DT no GPIO 4 e SCK no GPIO 5. O TX aguarda o HX711 responder antes de fazer a tara e transmitir as leituras. |
+| `ERRO: HX711 sem resposta!` | Confira 3,3 V em VCC, GND comum, DT no GPIO 18 e SCK no GPIO 19. O envio volta quando o sensor responde e a tara inicial está concluída. |
 | RX tentando conectar repetidamente | Confira o MAC Bluetooth exibido pelo TX e use placas com Bluetooth clássico. |

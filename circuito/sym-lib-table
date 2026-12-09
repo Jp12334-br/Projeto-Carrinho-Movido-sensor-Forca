@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "Carrinho")(type "KiCad")(uri "${KIPRJMOD}/Carrinho.kicad_sym")(options "")(descr "Módulos do carrinho e conexões externas"))
+)
